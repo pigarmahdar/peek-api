@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import PeekAPICore
 
@@ -54,6 +55,15 @@ public struct SpendMenuView: View {
         }
         .padding(14)
         .frame(width: 320)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(
+            GeometryReader { proxy in
+                MenuBarWindowSizeSync(contentSize: proxy.size)
+            }
+        )
+        .onDisappear {
+            engine.hoveredModelId = nil
+        }
     }
 
     // MARK: - Sections
@@ -116,6 +126,7 @@ public struct SpendMenuView: View {
                     .clipShape(Capsule())
                 }
             }
+            .frame(minHeight: 20)
 
             HStack(alignment: .firstTextBaseline) {
                 Text("Daily Spend / Target")
@@ -227,8 +238,10 @@ public struct SpendMenuView: View {
         .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
         .contentShape(Rectangle())
         .onHover { hovered in
-            withAnimation(.easeInOut(duration: 0.12)) {
-                engine.hoveredModelId = hovered ? item.rawModelId : nil
+            if hovered {
+                engine.hoveredModelId = item.rawModelId
+            } else if engine.hoveredModelId == item.rawModelId {
+                engine.hoveredModelId = nil
             }
         }
         .help(item.pricingTooltip)
@@ -497,5 +510,133 @@ public struct SpendMenuView: View {
         .padding(10)
         .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+// MARK: - MenuBarExtra Window Size Sync
+
+/// Keeps the MenuBarExtra NSPanel frame and window shadow synced to SwiftUI's intrinsic height
+/// when dynamic sections (models, settings, alerts, hover pricing) grow or shrink.
+@MainActor
+private struct MenuBarWindowSizeSync: NSViewRepresentable {
+    let contentSize: CGSize
+
+    func makeNSView(context: Context) -> SyncNSView {
+        SyncNSView(targetSize: contentSize)
+    }
+
+    func updateNSView(_ nsView: SyncNSView, context: Context) {
+        nsView.update(targetSize: contentSize)
+    }
+
+    @MainActor
+    final class SyncNSView: NSView {
+        private var targetSize: CGSize
+        private var lastSyncedSize: CGSize = .zero
+        private var syncScheduled: Bool = false
+        private var pendingForce: Bool = false
+        private var keyObserver: NSObjectProtocol?
+
+        init(targetSize: CGSize) {
+            self.targetSize = targetSize
+            super.init(frame: .zero)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        deinit {
+            if let keyObserver {
+                NotificationCenter.default.removeObserver(keyObserver)
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let keyObserver {
+                NotificationCenter.default.removeObserver(keyObserver)
+                self.keyObserver = nil
+            }
+            guard let window else { return }
+            keyObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didBecomeKeyNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.scheduleSync(force: true)
+                }
+            }
+            scheduleSync(force: true)
+        }
+
+        func update(targetSize: CGSize) {
+            self.targetSize = targetSize
+            let rounded = NSSize(width: ceil(targetSize.width), height: ceil(targetSize.height))
+            if abs(lastSyncedSize.width - rounded.width) > 0.5 || abs(lastSyncedSize.height - rounded.height) > 0.5 {
+                scheduleSync(force: false)
+            }
+        }
+
+        private func scheduleSync(force: Bool) {
+            pendingForce = pendingForce || force
+            guard !syncScheduled else { return }
+            syncScheduled = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let shouldForce = self.pendingForce
+                self.syncScheduled = false
+                self.pendingForce = false
+                self.syncWindowFrame(force: shouldForce)
+            }
+        }
+
+        private func syncWindowFrame(force: Bool) {
+            guard let window,
+                  window.isVisible,
+                  targetSize.width > 1, targetSize.height > 1,
+                  window.frame.width > 1, window.frame.height > 1 else {
+                return
+            }
+
+            let contentSize = NSSize(width: ceil(targetSize.width), height: ceil(targetSize.height))
+            let targetFrameSize = window.frameRect(forContentRect: NSRect(origin: .zero, size: contentSize)).size
+            let currentFrame = window.frame
+
+            let needsResize = abs(currentFrame.width - targetFrameSize.width) > 0.5
+                || abs(currentFrame.height - targetFrameSize.height) > 0.5
+
+            if needsResize {
+                if window.contentMinSize.height > contentSize.height {
+                    window.contentMinSize.height = contentSize.height
+                }
+                if window.contentMaxSize.height > 0 && window.contentMaxSize.height < contentSize.height {
+                    window.contentMaxSize.height = contentSize.height
+                }
+
+                // Keep top edge anchored directly beneath the menu bar
+                let newFrame = MenuBarWindowSizeSync.anchoredFrame(
+                    currentFrame: currentFrame,
+                    targetFrameSize: targetFrameSize
+                )
+                window.setFrame(newFrame, display: true, animate: false)
+                window.layoutIfNeeded()
+                window.invalidateShadow()
+            } else if force || abs(lastSyncedSize.height - contentSize.height) > 0.5 || abs(lastSyncedSize.width - contentSize.width) > 0.5 {
+                window.invalidateShadow()
+            }
+
+            lastSyncedSize = contentSize
+        }
+    }
+
+    static func anchoredFrame(currentFrame: NSRect, targetFrameSize: NSSize) -> NSRect {
+        var newFrame = currentFrame
+        let topY = currentFrame.maxY
+        newFrame.size = targetFrameSize
+        newFrame.origin.y = topY - targetFrameSize.height
+        return newFrame
     }
 }
