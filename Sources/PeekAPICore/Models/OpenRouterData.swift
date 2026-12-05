@@ -183,6 +183,29 @@ public struct AnalyticsQueryItem: Codable, Equatable {
     }
 }
 
+extension KeyedDecodingContainer {
+    func decodeFlexibleDouble(forKey key: Key, trimming: CharacterSet = .whitespacesAndNewlines) -> Double? {
+        if let d = try? decode(Double.self, forKey: key) {
+            return d
+        }
+        if let s = try? decode(String.self, forKey: key),
+           let d = Double(s.trimmingCharacters(in: trimming)) {
+            return d
+        }
+        return nil
+    }
+
+    func decodeFlexibleInt(forKey key: Key) -> Int? {
+        if let i = try? decode(Int.self, forKey: key) {
+            return i
+        }
+        if let s = try? decode(String.self, forKey: key), let i = Int(s) {
+            return i
+        }
+        return nil
+    }
+}
+
 public struct PricingOverride: Codable, Equatable, Sendable {
     public let utcDays: [String]?
     public let utcStart: Int?
@@ -224,33 +247,13 @@ public struct PricingOverride: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.utcDays = try? container.decodeIfPresent([String].self, forKey: .utcDays)
-        self.utcStart = Self.decodeFlexibleInt(container, key: .utcStart)
-        self.utcEnd = Self.decodeFlexibleInt(container, key: .utcEnd)
-        self.minPromptTokens = Self.decodeFlexibleInt(container, key: .minPromptTokens)
-        self.prompt = Self.decodeFlexibleDouble(container, key: .prompt)
-        self.completion = Self.decodeFlexibleDouble(container, key: .completion)
-        self.request = Self.decodeFlexibleDouble(container, key: .request)
-        self.image = Self.decodeFlexibleDouble(container, key: .image)
-    }
-
-    private static func decodeFlexibleDouble(_ container: KeyedDecodingContainer<CodingKeys>, key: CodingKeys) -> Double? {
-        if let d = try? container.decode(Double.self, forKey: key) {
-            return d
-        }
-        if let s = try? container.decode(String.self, forKey: key), let d = Double(s) {
-            return d
-        }
-        return nil
-    }
-
-    private static func decodeFlexibleInt(_ container: KeyedDecodingContainer<CodingKeys>, key: CodingKeys) -> Int? {
-        if let i = try? container.decode(Int.self, forKey: key) {
-            return i
-        }
-        if let s = try? container.decode(String.self, forKey: key), let i = Int(s) {
-            return i
-        }
-        return nil
+        self.utcStart = container.decodeFlexibleInt(forKey: .utcStart)
+        self.utcEnd = container.decodeFlexibleInt(forKey: .utcEnd)
+        self.minPromptTokens = container.decodeFlexibleInt(forKey: .minPromptTokens)
+        self.prompt = container.decodeFlexibleDouble(forKey: .prompt)
+        self.completion = container.decodeFlexibleDouble(forKey: .completion)
+        self.request = container.decodeFlexibleDouble(forKey: .request)
+        self.image = container.decodeFlexibleDouble(forKey: .image)
     }
 }
 
@@ -284,37 +287,29 @@ public struct ModelPricing: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.prompt = Self.decodeFlexibleDouble(container, key: .prompt) ?? 0.0
-        self.completion = Self.decodeFlexibleDouble(container, key: .completion) ?? 0.0
-        self.request = Self.decodeFlexibleDouble(container, key: .request)
-        self.image = Self.decodeFlexibleDouble(container, key: .image)
+        self.prompt = container.decodeFlexibleDouble(forKey: .prompt) ?? 0.0
+        self.completion = container.decodeFlexibleDouble(forKey: .completion) ?? 0.0
+        self.request = container.decodeFlexibleDouble(forKey: .request)
+        self.image = container.decodeFlexibleDouble(forKey: .image)
         self.overrides = try? container.decodeIfPresent([PricingOverride].self, forKey: .overrides)
     }
 
-    private static func decodeFlexibleDouble(_ container: KeyedDecodingContainer<CodingKeys>, key: CodingKeys) -> Double? {
-        if let d = try? container.decode(Double.self, forKey: key) {
-            return d
-        }
-        if let s = try? container.decode(String.self, forKey: key), let d = Double(s) {
-            return d
-        }
-        return nil
-    }
+    private static let utcCalendar: Calendar = {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        return calendar
+    }()
+
+    private static let utcDayNames = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
 
     public func effectiveRates(at date: Date = Date()) -> (prompt: Double, completion: Double) {
         guard let overrides = overrides, !overrides.isEmpty else {
             return (prompt, completion)
         }
 
-        var calendar = Calendar(identifier: .gregorian)
-        guard let utc = TimeZone(secondsFromGMT: 0) else {
-            return (prompt, completion)
-        }
-        calendar.timeZone = utc
-
+        let calendar = Self.utcCalendar
         let weekdayIndex = calendar.component(.weekday, from: date) - 1 // 0 = Sunday
-        let dayNames = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"]
-        let currentDay = dayNames[max(0, min(6, weekdayIndex))]
+        let currentDay = Self.utcDayNames[max(0, min(6, weekdayIndex))]
         let hour = calendar.component(.hour, from: date)
         let minute = calendar.component(.minute, from: date)
         let currentTime = hour * 100 + minute
@@ -432,9 +427,10 @@ public struct ModelSpendSummary: Identifiable, Equatable, Sendable {
         guard let pricing = pricing else {
             return "Pricing unavailable"
         }
+        let rates = pricing.effectiveRates(at: date)
         return """
-        Input:  $\(String(format: "%.2f", pricing.effectivePromptPerMillion(at: date))) / 1M tokens
-        Output: $\(String(format: "%.2f", pricing.effectiveCompletionPerMillion(at: date))) / 1M tokens
+        Input:  $\(String(format: "%.2f", rates.prompt * 1_000_000)) / 1M tokens
+        Output: $\(String(format: "%.2f", rates.completion * 1_000_000)) / 1M tokens
         """
     }
 
@@ -451,17 +447,9 @@ public struct ModelSpendSummary: Identifiable, Equatable, Sendable {
 }
 
 public enum SpendingStatus: Equatable {
-    case normal  // < $0.80
-    case warning // $0.80 - $1.50
-    case alert   // > $1.50
-
-    public var emoji: String {
-        switch self {
-        case .normal: return "🟢"
-        case .warning: return "🟡"
-        case .alert: return "🔴"
-        }
-    }
+    case normal  // <= 1.0x daily target
+    case warning // > 1.0x - 3.0x daily target
+    case alert   // > 3.0x daily target
 
     public var label: String {
         switch self {
@@ -493,8 +481,8 @@ public struct SpikeAlert: Equatable, Sendable {
     }
 }
 
-public extension Dictionary where Key == String, Value == ModelPricing {
-    func lookupPricing(for modelId: String) -> ModelPricing? {
+public extension Dictionary where Key == String {
+    func lookupModel(for modelId: String) -> Value? {
         if let direct = self[modelId] {
             return direct
         }
@@ -511,38 +499,17 @@ public extension Dictionary where Key == String, Value == ModelPricing {
                 return baseMatch
             }
         }
-        for (k, v) in self {
-            if k.hasPrefix(normalized) {
-                return v
-            }
-        }
-        return nil
+        return self
+            .filter { $0.key.hasPrefix(normalized) }
+            .min { ($0.key.count, $0.key) < ($1.key.count, $1.key) }?
+            .value
     }
 }
 
+public extension Dictionary where Key == String, Value == ModelPricing {
+    func lookupPricing(for modelId: String) -> ModelPricing? { lookupModel(for: modelId) }
+}
+
 public extension Dictionary where Key == String, Value == ModelCatalogItem {
-    func lookupItem(for modelId: String) -> ModelCatalogItem? {
-        if let direct = self[modelId] {
-            return direct
-        }
-        var normalized = modelId
-        if let match = normalized.range(of: "-\\d{8}$", options: .regularExpression) {
-            normalized.removeSubrange(match)
-            if let matchItem = self[normalized] {
-                return matchItem
-            }
-        }
-        if let colonIndex = normalized.firstIndex(of: ":") {
-            let baseId = String(normalized[..<colonIndex])
-            if let baseMatch = self[baseId] {
-                return baseMatch
-            }
-        }
-        for (k, v) in self {
-            if k.hasPrefix(normalized) {
-                return v
-            }
-        }
-        return nil
-    }
+    func lookupItem(for modelId: String) -> ModelCatalogItem? { lookupModel(for: modelId) }
 }

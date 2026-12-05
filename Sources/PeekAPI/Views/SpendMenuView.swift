@@ -219,11 +219,12 @@ public struct SpendMenuView: View {
             }
 
             if isHovered, let pricing = item.pricing {
+                let rates = pricing.effectiveRates()
                 HStack(spacing: 4) {
-                    Text("Input: $\(String(format: "%.2f", pricing.promptPerMillion))/1M")
+                    Text("Input: $\(String(format: "%.2f", rates.prompt * 1_000_000))/1M")
                     Text("•")
                         .opacity(0.4)
-                    Text("Output: $\(String(format: "%.2f", pricing.completionPerMillion))/1M")
+                    Text("Output: $\(String(format: "%.2f", rates.completion * 1_000_000))/1M")
                 }
                 .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                 .foregroundColor(.secondary)

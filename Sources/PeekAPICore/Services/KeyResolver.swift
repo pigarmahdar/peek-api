@@ -153,24 +153,11 @@ public final class KeyResolver: @unchecked Sendable {
 
         public init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: CodingKeys.self)
+            let currencyTrim = CharacterSet(charactersIn: "$ ").union(.whitespacesAndNewlines)
             self.key = try container.decodeIfPresent(String.self, forKey: .key)
             self.keyCommand = try container.decodeIfPresent(String.self, forKey: .keyCommand)
-            if let doubleVal = try? container.decodeIfPresent(Double.self, forKey: .monthlyBudgetTarget) {
-                self.monthlyBudgetTarget = doubleVal
-            } else if let stringVal = try? container.decodeIfPresent(String.self, forKey: .monthlyBudgetTarget),
-                      let parsed = Double(stringVal.trimmingCharacters(in: CharacterSet(charactersIn: "$ ").union(.whitespacesAndNewlines))) {
-                self.monthlyBudgetTarget = parsed
-            } else {
-                self.monthlyBudgetTarget = nil
-            }
-            if let doubleVal = try? container.decodeIfPresent(Double.self, forKey: .spikeguardThreshold) {
-                self.spikeguardThreshold = doubleVal
-            } else if let stringVal = try? container.decodeIfPresent(String.self, forKey: .spikeguardThreshold),
-                      let parsed = Double(stringVal.trimmingCharacters(in: CharacterSet(charactersIn: "$ ").union(.whitespacesAndNewlines))) {
-                self.spikeguardThreshold = parsed
-            } else {
-                self.spikeguardThreshold = nil
-            }
+            self.monthlyBudgetTarget = container.decodeFlexibleDouble(forKey: .monthlyBudgetTarget, trimming: currencyTrim)
+            self.spikeguardThreshold = container.decodeFlexibleDouble(forKey: .spikeguardThreshold, trimming: currencyTrim)
         }
     }
 
@@ -245,22 +232,22 @@ public final class KeyResolver: @unchecked Sendable {
     public func executeKeyCommand(_ command: String) -> String? {
         let process = Process()
         let pipe = Pipe()
-        let errorPipe = Pipe()
 
         process.standardOutput = pipe
-        process.standardError = errorPipe
+        process.standardError = FileHandle.nullDevice
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
         process.arguments = ["-c", command]
 
         do {
             try process.run()
+            // Read stdout before waitUntilExit to avoid deadlocking if output exceeds the OS pipe buffer
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
             process.waitUntilExit()
 
             guard process.terminationStatus == 0 else {
                 return nil
             }
 
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
             let output = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
             return (output?.isEmpty == false) ? output : nil
         } catch {

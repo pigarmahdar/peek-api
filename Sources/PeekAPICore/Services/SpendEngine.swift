@@ -23,10 +23,9 @@ public final class SpendEngine: ObservableObject {
     @Published public var activeSpikeAlert: SpikeAlert? = nil
     public var spikeguardThreshold: Double = 0.75
     public var lastAlertDate: Date? = nil
+    public var notificationsEnabled: Bool = true
 
-    public var modelPricingMap: [String: ModelPricing] {
-        modelCatalog.mapValues { $0.pricing }
-    }
+    public private(set) var modelPricingMap: [String: ModelPricing] = [:]
 
     // Budget Pacing Configurations
     @Published public var monthlyBudget: Double = 25.00
@@ -50,23 +49,21 @@ public final class SpendEngine: ObservableObject {
     private let client: OpenRouterClient
     private let keyResolver: KeyResolver
     private var pollingTimer: AnyCancellable?
-    private var isRefreshing: Bool = false
 
     public init(client: OpenRouterClient = OpenRouterClient(), keyResolver: KeyResolver = .shared) {
         self.client = client
         self.keyResolver = keyResolver
         self.isKeyConfigured = keyResolver.resolveKey() != nil
         self.connectionState = self.isKeyConfigured ? .offline : .unauthorized
-        if let configuredBudget = keyResolver.resolveBudgetTarget(), configuredBudget > 0 {
-            self.monthlyBudget = configuredBudget
-        }
-        if let configuredThreshold = keyResolver.resolveSpikeguardThreshold(), configuredThreshold > 0 {
-            self.spikeguardThreshold = configuredThreshold
+        if let config = keyResolver.loadConfigFile() {
+            if let configuredBudget = config.monthlyBudgetTarget, configuredBudget > 0 {
+                self.monthlyBudget = configuredBudget
+            }
+            if let configuredThreshold = config.spikeguardThreshold, configuredThreshold > 0 {
+                self.spikeguardThreshold = configuredThreshold
+            }
         }
         self.inputBudget = String(format: "%.2f", self.monthlyBudget)
-        if let cached = client.loadCachedModelCatalog() {
-            self.modelCatalog = cached
-        }
         Task { [weak self] in
             await self?.refreshModelCatalogIfNeeded()
         }
@@ -157,32 +154,29 @@ public final class SpendEngine: ObservableObject {
             }
     }
 
-    public func stopPolling() {
-        pollingTimer?.cancel()
-        pollingTimer = nil
-    }
-
     public func refresh(isWakeup: Bool = false) async {
-        guard !isRefreshing else { return }
-        isRefreshing = true
+        guard !isLoading else { return }
         isLoading = true
         errorMessage = nil
 
-        let resolvedKey = keyResolver.resolveKey()
+        let resolver = self.keyResolver
+        let (resolvedKey, config) = await Task.detached(priority: .userInitiated) {
+            (resolver.resolveKey(), resolver.loadConfigFile())
+        }.value
+
         isKeyConfigured = resolvedKey != nil
-        if let configuredBudget = keyResolver.resolveBudgetTarget(), configuredBudget > 0 {
+        if let configuredBudget = config?.monthlyBudgetTarget, configuredBudget > 0 {
             self.monthlyBudget = configuredBudget
             if !isEditingKey {
                 self.inputBudget = String(format: "%.2f", configuredBudget)
             }
         }
-        if let configuredThreshold = keyResolver.resolveSpikeguardThreshold(), configuredThreshold > 0 {
+        if let configuredThreshold = config?.spikeguardThreshold, configuredThreshold > 0 {
             self.spikeguardThreshold = configuredThreshold
         }
 
         guard isKeyConfigured else {
             isLoading = false
-            isRefreshing = false
             connectionState = .unauthorized
             errorMessage = OpenRouterError.missingKey.localizedDescription
             return
@@ -229,27 +223,23 @@ public final class SpendEngine: ObservableObject {
         }
 
         isLoading = false
-        isRefreshing = false
     }
 
     public func refreshModelCatalogIfNeeded(forceRefresh: Bool = false) async {
         do {
             let catalog = try await client.fetchModelCatalog(forceRefresh: forceRefresh)
             self.modelCatalog = catalog
+            self.modelPricingMap = catalog.mapValues { $0.pricing }
             attachPricingToModels()
         } catch {
             // Non-fatal background error
         }
     }
 
-    public func findCatalogItem(for modelId: String) -> ModelCatalogItem? {
-        modelCatalog.lookupItem(for: modelId)
-    }
-
     private func attachPricingToModels() {
         guard !modelCatalog.isEmpty else { return }
         self.models = self.models.map { item in
-            guard item.pricing == nil, let catalogItem = findCatalogItem(for: item.rawModelId) else {
+            guard item.pricing == nil, let catalogItem = modelCatalog.lookupItem(for: item.rawModelId) else {
                 return item
             }
             return ModelSpendSummary(
@@ -315,6 +305,8 @@ public final class SpendEngine: ObservableObject {
     }
 
     public func sendSpikeNotification(_ alert: SpikeAlert) {
+        guard notificationsEnabled else { return }
+
         let title = alert.isOvernight ? "⚠️ Spikeguard: Overnight Surge" : "⚠️ Spikeguard: Spend Spike Alert"
         let formattedDelta = String(format: "$%.2f", alert.delta)
         let body = "+\(formattedDelta) surge detected (Top: \(alert.topModel))"
@@ -331,11 +323,15 @@ public final class SpendEngine: ObservableObject {
                 }
             }
         } else {
-            // Fallback for terminal/CLI binary execution
-            let script = "display notification \"\(body)\" with title \"\(title)\" sound name \"default\""
+            // Fallback for terminal/CLI binary execution (pass strings via argv to avoid AppleScript escaping issues)
+            let script = """
+            on run argv
+                display notification (item 1 of argv) with title (item 2 of argv) sound name "default"
+            end run
+            """
             let process = Process()
             process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-            process.arguments = ["-e", script]
+            process.arguments = ["-e", script, body, title]
             try? process.run()
         }
     }

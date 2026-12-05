@@ -7,7 +7,6 @@ let package = Package(
         .macOS(.v13)
     ],
     products: [
-        .executable(name: "peek-api", targets: ["PeekAPI"]),
         .executable(name: "peek", targets: ["PeekAPI"]),
         .executable(name: "peek-check", targets: ["PeekAPICheck"])
     ],

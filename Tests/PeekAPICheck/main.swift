@@ -250,14 +250,15 @@ func testRealtimeAnalyticsProcessingAndMerging() throws {
     // 2026-10-20 13:00:00 SGT = 2026-10-20 05:00:00 UTC = 1792472400
     let testDate = Date(timeIntervalSince1970: 1792472400)
 
-    let historical = [
-        ActivityItem(date: "2026-10-18", model: "openai/gpt-4o", usage: 5.00),
-        ActivityItem(date: "2026-10-19", model: "openai/gpt-4o", usage: 5.90)
+    let monthItems = [
+        AnalyticsQueryItem(model: "openai/gpt-4o", totalUsage: 10.90),
+        AnalyticsQueryItem(model: "muse/spark-1.3-contributor", totalUsage: 0.195, byokUsage: 0.195),
+        AnalyticsQueryItem(model: "mimo/v2.5", totalUsage: 0.00709, byokUsage: 0.0)
     ]
 
-    let snapshot = client.processWithRealtime(
-        historical: historical,
-        realtime: envelope.items,
+    let snapshot = client.processRealtimeSnapshot(
+        today: envelope.items,
+        month: monthItems,
         relativeTo: testDate,
         timeZone: sgt
     )
@@ -270,7 +271,7 @@ func testRealtimeAnalyticsProcessingAndMerging() throws {
     assert(snapshot.topModelsToday[0].isBYOK == true, "top model BYOK mismatch")
     assert(snapshot.topModelsToday[1].isBYOK == false, "second model BYOK mismatch")
 
-    print("  ✅ Real-time Analytics query decoding, SGT timezone & spend merging passed")
+    print("  ✅ Real-time Analytics query decoding, SGT timezone & snapshot aggregation passed")
 }
 
 func testRealtimeSnapshotAndDateFormatAlignment() throws {
@@ -306,11 +307,6 @@ func testRealtimeSnapshotAndDateFormatAlignment() throws {
     let fallbackSnapshot = client.processActivityItems(activityWithTimestamps, relativeTo: testDate, timeZone: sgt)
     assert(abs(fallbackSnapshot.todaySpend - 0.75) < 0.001, "fallback todaySpend should match timestamped date")
     assert(abs(fallbackSnapshot.monthToDateSpend - 2.00) < 0.001, "fallback monthToDateSpend mismatch")
-
-    // 3. Test that processWithRealtime excludes timestamped today from historical items
-    let merged = client.processWithRealtime(historical: activityWithTimestamps, realtime: todayItems, relativeTo: testDate, timeZone: sgt)
-    assert(abs(merged.todaySpend - 1.12) < 0.001, "merged today spend mismatch")
-    assert(abs(merged.monthToDateSpend - (1.25 + 1.12)) < 0.001, "merged month spend should exclude today's historical item")
 
     print("  ✅ Real-time Snapshot & OpenRouter timestamped activity date alignment passed")
 }
@@ -458,10 +454,16 @@ func testModelPricingDecodingAndTooltip() throws {
     assert(loaded != nil, "Failed to load cached model catalog")
     assert(loaded?["deepseek/deepseek-chat"]?.pricing.promptPerMillion == deepseek.pricing.promptPerMillion, "Cached item mismatch")
 
-    // Verify date-versioned slug lookup
+    // Verify date-versioned slug lookup & deterministic shortest-prefix fallback
     let pricingMap = catalogMap.mapValues { $0.pricing }
     assert(catalogMap.lookupItem(for: "deepseek/deepseek-chat-20261017")?.id == "deepseek/deepseek-chat", "Date slug item lookup mismatch")
     assert(pricingMap.lookupPricing(for: "anthropic/claude-3.5-sonnet-20260922")?.promptPerMillion == 3.00, "Date slug pricing lookup mismatch")
+
+    let prefixMap: [String: ModelPricing] = [
+        "anthropic/claude-3.5-sonnet:beta": ModelPricing(prompt: 0.000009, completion: 0.000018),
+        "anthropic/claude-3.5-sonnet-v2": ModelPricing(prompt: 0.000003, completion: 0.000015)
+    ]
+    assert(abs((prefixMap.lookupPricing(for: "anthropic/claude-3.5-sonnet")?.promptPerMillion ?? 0) - 3.00) < 0.001, "Prefix fallback should deterministically pick shortest matching key")
 
     // Verify dynamic pricing overrides (peak vs off-peak time of day)
     let overridesJSON = """
@@ -612,6 +614,7 @@ func testConnectionHealthStates() {
 @MainActor
 func testSpikeguardDetection() {
     let engine = SpendEngine()
+    engine.notificationsEnabled = false
     engine.spikeguardThreshold = 0.75
     let models = [ModelSpendSummary(rawModelId: "xiaomi/mimo-v2.6-flash", displayName: "MiMo V2.6-flash", cost: 1.20, percentage: 80.0, isBYOK: true)]
     let now = Date()

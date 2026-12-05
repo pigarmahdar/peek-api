@@ -65,25 +65,7 @@ public final class OpenRouterClient: Sendable {
         }
 
         let url = URL(string: "https://openrouter.ai/api/v1/credits")!
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        let (data, response) = try await performRequest(request)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw OpenRouterError.networkError("Invalid response type")
-        }
-
-        if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
-            keyResolver.invalidateCache()
-            throw OpenRouterError.unauthorized
-        }
-
-        guard (200...299).contains(httpResponse.statusCode) else {
-            let errorMsg = String(data: data, encoding: .utf8)
-            throw OpenRouterError.httpError(statusCode: httpResponse.statusCode, message: errorMsg)
-        }
+        let data = try await performAuthenticatedRequest(url: url, method: "GET", key: key)
 
         do {
             let envelope = try JSONDecoder().decode(CreditsEnvelope.self, from: data)
@@ -133,14 +115,6 @@ public final class OpenRouterClient: Sendable {
         }
     }
 
-    public func fetchRealtimeTodaySpend(
-        key: String? = nil,
-        now: Date = Date(),
-        timeZone: TimeZone = .current
-    ) async throws -> [AnalyticsQueryItem] {
-        try await fetchRealtimeSpend(key: key, from: startOfDay(for: now, timeZone: timeZone), to: now)
-    }
-
     public func fetchRealtimeSpend(
         key: String? = nil,
         from startDate: Date,
@@ -152,37 +126,17 @@ public final class OpenRouterClient: Sendable {
 
         let isoFormatter = ISO8601DateFormatter()
         isoFormatter.formatOptions = [.withInternetDateTime]
-        let startISO = isoFormatter.string(from: startDate)
-        let endISO = isoFormatter.string(from: endDate)
-
-        let url = URL(string: "https://openrouter.ai/api/v1/analytics/query")!
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("Bearer \(resolvedKey)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-
         let query = AnalyticsQueryRequest(
             metrics: ["total_usage", "byok_usage"],
             dimensions: ["model"],
-            timeRange: .init(start: startISO, end: endISO)
+            timeRange: .init(
+                start: isoFormatter.string(from: startDate),
+                end: isoFormatter.string(from: endDate)
+            )
         )
-        request.httpBody = try JSONEncoder().encode(query)
-
-        let (data, response) = try await performRequest(request)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw OpenRouterError.networkError("Invalid response type")
-        }
-
-        if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
-            keyResolver.invalidateCache()
-            throw OpenRouterError.unauthorized
-        }
-
-        guard (200...299).contains(httpResponse.statusCode) else {
-            let errorMsg = String(data: data, encoding: .utf8)
-            throw OpenRouterError.httpError(statusCode: httpResponse.statusCode, message: errorMsg)
-        }
+        let body = try JSONEncoder().encode(query)
+        let url = URL(string: "https://openrouter.ai/api/v1/analytics/query")!
+        let data = try await performAuthenticatedRequest(url: url, method: "POST", key: resolvedKey, body: body)
 
         let envelope = try JSONDecoder().decode(AnalyticsQueryEnvelope.self, from: data)
         return envelope.items
@@ -190,25 +144,7 @@ public final class OpenRouterClient: Sendable {
 
     private func fetchHistoricalActivity(key: String) async throws -> [ActivityItem] {
         let url = URL(string: "https://openrouter.ai/api/v1/activity")!
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        request.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        let (data, response) = try await performRequest(request)
-        guard let httpResponse = response as? HTTPURLResponse else {
-            throw OpenRouterError.networkError("Invalid response type")
-        }
-
-        if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
-            keyResolver.invalidateCache()
-            throw OpenRouterError.unauthorized
-        }
-
-        guard (200...299).contains(httpResponse.statusCode) else {
-            let errorMsg = String(data: data, encoding: .utf8)
-            throw OpenRouterError.httpError(statusCode: httpResponse.statusCode, message: errorMsg)
-        }
+        let data = try await performAuthenticatedRequest(url: url, method: "GET", key: key)
 
         if let envelope = try? JSONDecoder().decode(ActivityEnvelope.self, from: data) {
             return envelope.data
@@ -275,95 +211,11 @@ public final class OpenRouterClient: Sendable {
         }
 
         let monthSpend = month.reduce(0.0) { $0 + $1.cost }
-
-        let sortedModels = modelSpendAccumulator
-            .sorted { $0.value.cost > $1.value.cost }
-            .map { modelId, tuple in
-                let percentage = todaySpend > 0 ? (tuple.cost / todaySpend) * 100.0 : 0.0
-                return ModelSpendSummary(
-                    rawModelId: modelId,
-                    displayName: ModelSpendSummary.cleanName(for: modelId),
-                    cost: tuple.cost,
-                    percentage: percentage,
-                    isBYOK: tuple.isBYOK,
-                    pricing: modelPricing.lookupPricing(for: modelId)
-                )
-            }
-
-        return ActivitySnapshot(
-            todayDateUTC: todayString,
+        let sortedModels = buildTopModels(
+            from: modelSpendAccumulator,
             todaySpend: todaySpend,
-            monthToDateSpend: monthSpend,
-            topModelsToday: sortedModels,
-            allTodayItems: todayItems
+            modelPricing: modelPricing
         )
-    }
-
-    public func processWithRealtime(
-        historical: [ActivityItem],
-        realtime: [AnalyticsQueryItem],
-        relativeTo now: Date,
-        timeZone: TimeZone = .current,
-        modelPricing: [String: ModelPricing] = [:]
-    ) -> ActivitySnapshot {
-        let formatter = DateFormatter()
-        formatter.timeZone = timeZone
-        formatter.dateFormat = "yyyy-MM-dd"
-        let todayString = formatter.string(from: now)
-
-        formatter.dateFormat = "yyyy-MM"
-        let currentMonthString = formatter.string(from: now)
-
-        var todaySpend: Double = 0.0
-        var modelSpendAccumulator: [String: (cost: Double, isBYOK: Bool)] = [:]
-        var todayItems: [ActivityItem] = []
-
-        for item in realtime {
-            guard let model = item.model else { continue }
-            let cost = item.cost
-            todaySpend += cost
-
-            let current = modelSpendAccumulator[model] ?? (cost: 0.0, isBYOK: false)
-            modelSpendAccumulator[model] = (
-                cost: current.cost + cost,
-                isBYOK: current.isBYOK || item.isBYOK
-            )
-
-            let byokCost = item.byokUsage ?? (item.isBYOK ? cost : 0.0)
-            let walletCost = max(0.0, cost - byokCost)
-
-            todayItems.append(ActivityItem(
-                date: todayString,
-                model: model,
-                providerName: item.provider,
-                usage: walletCost,
-                byokUsageInference: byokCost,
-                requests: nil
-            ))
-        }
-
-        // Sum historical completed days for current month excluding today to prevent double-counting
-        var monthSpend: Double = 0.0
-        for item in historical {
-            if item.date.hasPrefix(currentMonthString) && !item.date.hasPrefix(todayString) {
-                monthSpend += item.totalCost
-            }
-        }
-        monthSpend += todaySpend
-
-        let sortedModels = modelSpendAccumulator
-            .sorted { $0.value.cost > $1.value.cost }
-            .map { modelId, tuple in
-                let percentage = todaySpend > 0 ? (tuple.cost / todaySpend) * 100.0 : 0.0
-                return ModelSpendSummary(
-                    rawModelId: modelId,
-                    displayName: ModelSpendSummary.cleanName(for: modelId),
-                    cost: tuple.cost,
-                    percentage: percentage,
-                    isBYOK: tuple.isBYOK,
-                    pricing: modelPricing.lookupPricing(for: modelId)
-                )
-            }
 
         return ActivitySnapshot(
             todayDateUTC: todayString,
@@ -412,7 +264,27 @@ public final class OpenRouterClient: Sendable {
             }
         }
 
-        let sortedModels = modelSpendAccumulator
+        let sortedModels = buildTopModels(
+            from: modelSpendAccumulator,
+            todaySpend: todaySpend,
+            modelPricing: modelPricing
+        )
+
+        return ActivitySnapshot(
+            todayDateUTC: todayString,
+            todaySpend: todaySpend,
+            monthToDateSpend: monthSpend,
+            topModelsToday: sortedModels,
+            allTodayItems: todayItems
+        )
+    }
+
+    private func buildTopModels(
+        from accumulator: [String: (cost: Double, isBYOK: Bool)],
+        todaySpend: Double,
+        modelPricing: [String: ModelPricing]
+    ) -> [ModelSpendSummary] {
+        accumulator
             .sorted { $0.value.cost > $1.value.cost }
             .map { modelId, tuple in
                 let percentage = todaySpend > 0 ? (tuple.cost / todaySpend) * 100.0 : 0.0
@@ -425,14 +297,6 @@ public final class OpenRouterClient: Sendable {
                     pricing: modelPricing.lookupPricing(for: modelId)
                 )
             }
-
-        return ActivitySnapshot(
-            todayDateUTC: todayString,
-            todaySpend: todaySpend,
-            monthToDateSpend: monthSpend,
-            topModelsToday: sortedModels,
-            allTodayItems: todayItems
-        )
     }
 
     // MARK: - Model Catalog & Pricing
@@ -504,6 +368,39 @@ public final class OpenRouterClient: Sendable {
             }
             throw error
         }
+    }
+
+    private func performAuthenticatedRequest(
+        url: URL,
+        method: String,
+        key: String,
+        body: Data? = nil
+    ) async throws -> Data {
+        var request = URLRequest(url: url)
+        request.httpMethod = method
+        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
+        }
+
+        let (data, response) = try await performRequest(request)
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw OpenRouterError.networkError("Invalid response type")
+        }
+
+        if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
+            keyResolver.invalidateCache()
+            throw OpenRouterError.unauthorized
+        }
+
+        guard (200...299).contains(httpResponse.statusCode) else {
+            let errorMsg = String(data: data, encoding: .utf8)
+            throw OpenRouterError.httpError(statusCode: httpResponse.statusCode, message: errorMsg)
+        }
+
+        return data
     }
 
     private func performRequest(_ request: URLRequest) async throws -> (Data, URLResponse) {
